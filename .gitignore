@@ -1,0 +1,7 @@
+cookies.txt
+.token
+node_modules/
+projects/
+manifest.json
+scrape.log
+*.log

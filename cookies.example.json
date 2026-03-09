@@ -1,0 +1,24 @@
+[
+    {
+        "domain": ".chatgpt.com",
+        "name": "__Secure-next-auth.session-token",
+        "value": "YOUR_SESSION_TOKEN_HERE",
+        "path": "/",
+        "secure": true,
+        "httpOnly": true
+    },
+    {
+        "domain": ".chatgpt.com",
+        "name": "_puid",
+        "value": "YOUR_PUID_HERE",
+        "path": "/",
+        "secure": true
+    },
+    {
+        "domain": ".chatgpt.com",
+        "name": "oai-sc",
+        "value": "YOUR_OAI_SC_HERE",
+        "path": "/",
+        "secure": true
+    }
+]
