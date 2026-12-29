@@ -54,7 +54,7 @@ Each conversation is saved as a Markdown file with metadata and full message his
 **Created:** 2025-03-04 10:17:19 UTC
 **Updated:** 2025-03-04 10:17:53 UTC
 **Model:** gpt-4o
-**Conversation ID:** 69a80685-0a40-838e-a26f-7bb5cad90173
+**Conversation ID:** 12345678-1234-1234-1234-123456789abc
 
 ---
 
@@ -130,10 +130,10 @@ echo -n "eyJhbGci..." > .token
 
 ### 3. Test With a Single Conversation
 
-Find any conversation ID from your ChatGPT URL (e.g., `https://chatgpt.com/c/69a80685-0a40-838e-a26f-7bb5cad90173`) and test:
+Find any conversation ID from your ChatGPT URL (e.g., `https://chatgpt.com/c/12345678-1234-1234-1234-123456789abc`) and test:
 
 ```bash
-node scraper.js --conv 69a80685-0a40-838e-a26f-7bb5cad90173
+node scraper.js --conv 12345678-1234-1234-1234-123456789abc
 ```
 
 This saves one conversation to `projects/[No Project]/`. Check that it looks right before doing a full scrape.
