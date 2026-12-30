@@ -1,7 +1,14 @@
+# Your login
 cookies.txt
+cookies.json
+chatgpt-cookies*.json
 .token
-node_modules/
+
+# Your conversations
 projects/
+originals/
 manifest.json
-scrape.log
+*.part
 *.log
+
+node_modules/
