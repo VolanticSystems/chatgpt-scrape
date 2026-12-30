@@ -2,7 +2,7 @@
 
 Export your ChatGPT conversations to local Markdown files, organized by project. Includes images, uploaded documents, files ChatGPT made for you, project files, citations, earlier versions of edited messages, memories, and custom instructions.
 
-Some things are left out of the Markdown: ChatGPT's reasoning notes, its search commands, and the text its searches and file lookups returned to it. Audio, and other content the scripts do not know, is marked `[Not saved: ...]`. Everything ChatGPT sent for a conversation is also kept in its original form, in `originals/`; that includes the text left out of the Markdown, but not audio files.
+Some things are left out of the Markdown: ChatGPT's reasoning notes, its search commands, and the text its searches and file lookups returned to it. Audio, web pictures and widgets that ChatGPT shows in its answers, and other content the scripts do not know, are marked as not saved. Maps and charts become lists and tables. Everything ChatGPT sent for a conversation is also kept in its original form, in `originals/`; that includes the text left out of the Markdown, but not audio files.
 
 ChatGPT has no cross-conversation search within projects. This scraper creates a local, searchable archive of everything — so you can `grep` across your entire history.
 
@@ -149,7 +149,7 @@ This will:
 4. Save your ChatGPT memories and custom instructions
 5. Check the files on disk and print what is missing
 
-Expect this to take a while depending on how many conversations you have. Progress is recorded after every conversation, so if a run stops, start it again and it carries on where it was. Problems are printed as they happen and counted at the end; the next run tries those conversations and files again. Images and files that ChatGPT no longer has are named in the text but not tried again. Files that ChatGPT made for you expire, so save those conversations soon.
+Expect this to take long. In our experience ChatGPT allows a burst of a couple of hundred conversations and then about 60 an hour, so an account with 1,900 conversations takes more than a day. Progress is recorded after every conversation, so if a run stops, start it again and it carries on where it was. Problems are printed as they happen and counted at the end; the next run tries those conversations and files again. Images and files that ChatGPT no longer has, or refuses to give, are named in the text but not tried again. Files that ChatGPT made for you expire, so save those conversations soon.
 
 If two conversations in the same folder have the same title, the second is saved as `{title} (first 8 characters of its ID).md`. Titles that differ only in capitals count as the same. Files with the same name in one conversation or project each get an ID added to the name. Very long titles are shortened in file names.
 
@@ -159,6 +159,12 @@ To check the archive without downloading anything:
 
 ```bash
 node scraper.js --check
+```
+
+After an update of these scripts, you can write the Markdown files again from the data in `originals/`, also without downloading anything:
+
+```bash
+node scraper.js --rebuild
 ```
 
 ### 5. Incremental Updates

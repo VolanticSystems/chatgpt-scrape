@@ -53,8 +53,8 @@ function runCurl(args) {
 
 // Repeats a request that was refused for speed (429) or failed for a passing reason
 // (server error, broken connection). Anything else is reported at once.
-async function withRetry(request) {
-  const limitedWaits = [30, 60, 120, 240], faultWaits = [5, 20, 60]; // seconds
+async function withRetry(request, faultWaits = [5, 20, 60]) { // seconds
+  const limitedWaits = [30, 60, 120, 240];
   for (let limited = 0, faults = 0; ;) {
     try {
       return request();
@@ -70,9 +70,9 @@ async function withRetry(request) {
   }
 }
 
-async function apiGet(urlPath) { return JSON.parse(await apiGetText(urlPath)); }
+async function apiGet(urlPath, faultWaits) { return JSON.parse(await apiGetText(urlPath, faultWaits)); }
 
-function apiGetText(urlPath) {
+function apiGetText(urlPath, faultWaits) {
   return withRetry(() => {
     const raw = runCurl([
       '-sS', '--connect-timeout', '20', '--max-time', '180', '-w', '\n%{http_code}',
@@ -93,7 +93,7 @@ function apiGetText(urlPath) {
     if (status === 401) throw new LoginError('ChatGPT says the login has expired. Log in again, export the cookies, run refresh-auth.js.');
     if (status !== 200) throw new HttpError(status, body);
     return body;
-  });
+  }, faultWaits);
 }
 
 // Only ChatGPT itself gets the token and cookies. Other storage servers use signed addresses.
@@ -199,6 +199,18 @@ function imageFromPointer(pointer, part = {}) {
   return { id: segments.find(s => /^file[-_]/.test(s)) || segments[0], size: part.size_bytes, isImage: true };
 }
 
+// "turn1business0" -> "Name, address", from wherever in the message's data a place carries its reference
+function placeNames(data, found = {}) {
+  if (!data || typeof data !== 'object') return found;
+  const ref = Array.isArray(data.refs) && data.refs.length === 1 ? data.refs[0] : null;
+  if (ref && ref.ref_type) {
+    const place = [data, ...Object.values(data)].find(v => v && typeof v === 'object' && typeof v.name === 'string' && v.name);
+    if (place) found[`turn${ref.turn_index}${ref.ref_type}${ref.ref_index}`] = { name: place.name, address: place.address || '' };
+  }
+  for (const v of Object.values(data)) placeNames(v, found);
+  return found;
+}
+
 const SANDBOX_LINK = /(!?)\[([^\]\n]*)\]\(sandbox:((?:[^()\n]|\([^()\n]*\))+)\)/g; // the path may hold (brackets)
 function sandboxPath(link) { try { return decodeURIComponent(link); } catch (e) { return link; } }
 function sandboxId(messageId, link) { return `${messageId}:${sandboxPath(link)}`; }
@@ -273,7 +285,10 @@ function readMessage(msg) {
     role, text, files, isCode,
     language,
     contentRefs: metadata.content_references || [],
-    searchResultGroups: metadata.search_result_groups || []
+    searchResultGroups: metadata.search_result_groups || [],
+    citations: metadata.citations || [],
+    isPage: !!metadata.model_dil_v2, // written with layout tags such as <row> and <Chart>
+    places: /<(Entity|MapWidget)/.test(text) ? placeNames([metadata.content_references, metadata.view_state]) : {}
   };
 }
 
@@ -328,14 +343,40 @@ function extractBranches(conv) {
 // --------------- Markdown ---------------
 
 const REF = /turn(\d+)([a-z_]+?)(\d+)/g; // "turn0search3": a turn, a type and an index
-const cleanUrl = url => url.replace(/[?&]utm_source=chatgpt\.com$/, '');
+const cleanUrl = url => url.replace(/#:~:text=.*$/, '').replace(/[?&]utm_source=chatgpt\.com$/, '');
+const describe = p => p.name + (p.address ? ` (${p.address})` : '');
 // ChatGPT's own readable version of a widget; products often come with empty links
 const cleanAlt = alt => alt.replace(/[?&]utm_source=chatgpt\.com(?=[)\s]|$)/g, '').replace(/\[([^\]]*)\]\(\)/g, '$1').trim();
+
+// ChatGPT's page-style answers: takes out the layout tags and keeps what they hold
+const ATTRIBUTES = '(?:\\s(?:[^<>{}"]|"[^"]*"|\\{(?:[^{}]|\\{(?:[^{}]|\\{[^{}]*\\})*\\})*\\})*)?';
+const LAYOUT = 'box|row|col|column|grid|card|text|caption|title|badge|button|pressable|divider|spacer|icon|WritingBlock|MemoryCite';
+function plainPage(text) {
+  return text
+    .replace(/<svg\b[^]*?<\/svg>/g, svg => {
+      const labels = [...svg.matchAll(/<text\b[^>]*>([^<]+)/g)].map(m => m[1].trim()).filter(Boolean);
+      return labels.length > 0 ? `[Drawing not saved: ${labels.join('; ')}]` : '[Drawing not saved]';
+    })
+    .replace(new RegExp(`<Chart${ATTRIBUTES}/>|<Chart\\s+content=\\{(.*)\\}\\s*/>`, 'g'), chart => {
+      try {
+        const { meta = {}, series = [], xKey, data } = JSON.parse(chart.slice(chart.indexOf('{') + 1, chart.lastIndexOf('}')));
+        const columns = [{ dataKey: xKey, label: xKey }, ...series];
+        const row = cells => `| ${cells.map(c => String(c === undefined || c === null ? '' : c).replace(/\|/g, '\\|')).join(' | ')} |`;
+        return `\n**Chart: ${meta.title || 'untitled'}**${meta.description ? '\n\n' + meta.description : ''}\n\n`
+          + [row(columns.map(c => c.label || c.dataKey)), row(columns.map(() => '---')), ...data.map(d => row(columns.map(c => d[c.dataKey])))].join('\n') + '\n';
+      } catch (e) { return chart; }
+    })
+    // A line that starts with a tag is indented for layout only; left in, it would turn into a code block
+    .replace(new RegExp(`^[ \\t]+(?=</?(?:${LAYOUT})\\b)`, 'gm'), '')
+    .replace(/<\/(box|row|col|column|grid|card|text|caption|title|WritingBlock)>/g, '\n')
+    .replace(new RegExp(`</?(?:${LAYOUT})${ATTRIBUTES}\\s*/?>`, 'g'), '')
+    .replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n');
+}
 
 // Replaces ChatGPT's inline markers with footnotes and plain text. A marker is an invisible
 // character, a name, then arguments: <E200>cite<E202>turn0search3<E201>.
 // `footnotes` (URL or file name -> number) is shared by the whole conversation, so each number is one source.
-function processText(text, contentRefs, searchResultGroups, footnotes) {
+function processText({ text, contentRefs, searchResultGroups, citations, places, isPage }, footnotes) {
   const urlByRef = {}, urlsByIndex = {};
   const learn = (ref, url) => {
     if (!ref || !url) return;
@@ -350,11 +391,21 @@ function processText(text, contentRefs, searchResultGroups, footnotes) {
     for (const item of r.items || []) for (const ref of item.refs || []) learn(ref, item.url);
   }
 
+  // Some citations are recorded only by their position in the text
+  const letters = citations.length > 0 ? [...text] : [];
+  for (const c of citations) {
+    const words = letters.slice(c.start_ix, c.end_ix).join('');
+    if (c.metadata && /^【.*】$/.test(words) && !(refByMarker[words] && (refByMarker[words].url || refByMarker[words].name))) refByMarker[words] = c.metadata;
+  }
+  const note = source => {
+    if (!footnotes.has(source)) footnotes.set(source, footnotes.size + (footnotes.first || 1));
+    return `[^${footnotes.get(source)}]`;
+  };
+
   const footnotesFor = (args, known) => {
     const marks = [];
     const mark = source => {
-      if (!footnotes.has(source)) footnotes.set(source, footnotes.size + (footnotes.first || 1));
-      const m = `[^${footnotes.get(source)}]`;
+      const m = note(source);
       if (!marks.includes(m)) marks.push(m);
     };
     for (const [ref, , , index] of args.matchAll(REF)) {
@@ -377,6 +428,15 @@ function processText(text, contentRefs, searchResultGroups, footnotes) {
     const alt = known && known.alt ? cleanAlt(known.alt) : '';
     if (name === 'navlist' && alt) return `${args[0] || ''}\n${alt}`;
     if (alt) return alt;
+    if (name === 'memcite') return ''; // "I used your saved memory"
+    if (name === 'map' && known && (known.entities || []).length > 0) {
+      return 'Map:\n' + known.entities.map(e => '- ' + describe({ name: e.name, address: (e.entity || e).address })).join('\n');
+    }
+    if (name === 'genui') return `[Widget not saved: ${(known && known.name) || 'unknown'}]`;
+    if (name === 'image_group') {
+      try { return `[Pictures not saved: ${JSON.parse(args[0]).query.join('; ')}]`; } catch (e) {}
+    }
+    if (name !== 'navlist' && args[0] && !/^\s*[[{]/.test(args[0]) && !/^turn\d/.test(args[0])) return args[0] + footnotesFor(args.join(' '), known);
     const marks = footnotesFor(args.join(' '), known);
     if (name === 'url') return args[1] && /^https?:/.test(args[1]) ? `[${args[0]}](${args[1]})` : args[0] || '';
     if (name === 'navlist') return `${args[0] || ''} ${marks}`.trim();
@@ -384,7 +444,7 @@ function processText(text, contentRefs, searchResultGroups, footnotes) {
     let data = null;
     try { data = JSON.parse(args[0]); } catch (e) {}
     if (Array.isArray(data)) {
-      const words = data.filter(x => typeof x === 'string' && !/^turn\d+[a-z_]+\d+$/.test(x));
+      const words = data.filter(x => typeof x === 'string' && !/^turn\d+[a-z_]+\d+/.test(x));
       const label = name === 'entity' && words.length > 1 ? words[1] : words[0];
       if (label) return label + marks;
     }
@@ -395,8 +455,37 @@ function processText(text, contentRefs, searchResultGroups, footnotes) {
   // split puts code blocks and inline code at the odd positions.
   out = out.split(/(^ *```[^]*?(?:^ *```+ *$|(?![^]))|`[^`\n]+`)/m).map((part, i) => i % 2 ? part : part
     .replace(/ ?<Cite\s+refs?=[^>\n]*turn\d[^>\n]*\/>/g, tag => footnotesFor(tag))
+    .replace(/【[^】\n]{1,300}】/g, whole => {
+      const r = refByMarker[whole];
+      if (!r) return whole;
+      const page = r.url || r.clicked_from_url;
+      if (page) return note(cleanUrl(page));
+      if (r.type === 'file' && r.name) return note(r.name);
+      if (r.alt) return cleanAlt(r.alt);
+      return r.type === 'optimistic_image_citation' ? `[Picture not saved: ${r.query}]` : whole;
+    })
     .replace(/<Entity\s[^>\n]*?value="([^"\n]*)"[^>\n]*\/>/g, '$1')
+    .replace(/<Entity\s+[^>\n]*?ref="(turn\d+[a-z_]+\d+)"[^>\n]*\/>/g, (tag, ref) => places[ref] ? places[ref].name : '[name not available]')
+    .replace(/<AsyncImage(?:Group)?\s[^>\n]*\/>/g, tag => {
+      const about = [...((tag.match(/ query=(\{[^}]*\}|"[^"]*")/) || [])[1] || '').matchAll(/"([^"]+)"/g)].map(m => m[1]);
+      return about.length > 0 ? `[Picture not saved: ${about.join('; ')}]` : '[Picture not saved]';
+    })
+    .replace(/<MapWidget\w*\s[^\n]*?points=\{\[([^\]\n]*)\]\}[^>\n]*\/>/g, (tag, points) => {
+      const list = [...points.matchAll(/\{[^{}]*\}/g)].map(([point]) => {
+        const get = key => (point.match(new RegExp(`"?${key}"?:\\s*"([^"]*)"`)) || [])[1];
+        return get('name') ? { name: get('name'), address: get('address') } : places[get('ref')];
+      }).filter(Boolean);
+      return list.length > 0 ? 'Map:\n' + list.map(p => '- ' + describe(p)).join('\n') : '[Map not saved]';
+    })
+    // Codes ChatGPT wrote out in plain letters: [turn0search8], [turn0search8](#), iturn0image1turn0image6
+    .replace(/\[(turn\d+[a-z_]+\d+)\](?:\(#\)|(?!\())/g, (whole, ref) => footnotesFor(ref) || whole)
+    .replace(/\bi(?:turn\d+image\d+)+/g, '[Pictures not saved]')
     .replace(/<Link\s+url="(https?:[^"\n]*)"\s+title="([^"\n]*)"\s*\/>/g, (tag, url, title) => `[${title}](${cleanUrl(url)})`)).join('');
+
+  // Pages that are small programs ({#each ...}) are left as ChatGPT wrote them
+  if (isPage && !/\{#(each|if)\b/.test(out)) {
+    out = out.split(/(^ *```[^]*?(?:^ *```+ *$|(?![^]))|`[^`\n]+`)/m).map((part, i) => i % 2 ? part : plainPage(part)).join('');
+  }
 
   // Strip what is left of the invisible characters, and broken halves of surrogate pairs.
   // Whole pairs are emoji and stay.
@@ -450,7 +539,7 @@ function buildMarkdown(conv, messages, branches, assetsFolder, names, saved) {
     }
     let text = msg.isCode
       ? (msg.text.trim() ? codeBlock(msg.text, msg.language) : '')
-      : processText(msg.text, msg.contentRefs, msg.searchResultGroups, footnotes);
+      : processText(msg, footnotes);
     if (!msg.isCode) {
       text = text.replace(SANDBOX_LINK, (whole, bang, label, link) => {
         const id = sandboxId(msg.id, link);
@@ -464,7 +553,7 @@ function buildMarkdown(conv, messages, branches, assetsFolder, names, saved) {
   if (branches.length > 0) {
     md += '---\n\n## Earlier versions\n\nMessages that were edited, or answered again, and what followed them.\n\n';
     branches.forEach(({ insteadOf, messages: old }, i) => {
-      const words = insteadOf ? processText(insteadOf.text, insteadOf.contentRefs, insteadOf.searchResultGroups, new Map())
+      const words = insteadOf ? processText(insteadOf, new Map())
         .replace(/\[\^\d+\]/g, '').replace(/\s+/g, ' ').replace(/[`<>]/g, '').trim() : '';
       const start = [...words].slice(0, 80).join('') + ([...words].length > 80 ? '...' : '');
       md += `### Earlier version ${i + 1}\n\n`;
@@ -507,14 +596,16 @@ async function saveAsset(file, outPath, convId) {
   try {
     const info = await apiGet(file.sandbox
       ? `/conversation/${convId}/interpreter/download?message_id=${file.messageId}&sandbox_path=${encodeURIComponent(file.sandbox)}`
-      : '/files/download/' + file.id + '?inline=false');
+      : '/files/download/' + file.id + '?inline=false', file.sandbox ? [5] : undefined);
     if (info.download_url) {
       await download(info.download_url, outPath, file.size === 0);
       result = 'saved';
     }
   } catch (e) {
     if (e instanceof LoginError || e.status === 429) throw e; // the whole conversation is tried again later
-    if (![404, 410, 422].includes(e.status)) {
+    // Expired files that ChatGPT made answer 500 every time; some uploads are "Forbidden" for good
+    const gone = [404, 410, 422].includes(e.status) || (file.sandbox && e.status === 500) || (e.status === 403 && /"Forbidden"/.test(e.message));
+    if (!gone) {
       console.log(`    ✗ ${file.name}: ${e.message.substring(0, 100)}`);
       return 'failed';
     }
@@ -618,6 +709,43 @@ function carryAssets(convId, entry, title) {
   if (oldAssets.toLowerCase() !== newAssets.toLowerCase() && fs.existsSync(oldAssets)) {
     fs.cpSync(oldAssets, newAssets, { recursive: true, force: false });
   }
+}
+
+// Writes the readable files again from the original data, without downloading anything.
+// A file is left as it is if the new text would link to fewer pictures and files than it does.
+function rebuild() {
+  const manifest = loadManifest();
+  const stats = { rewritten: 0, same: 0, kept: 0, noOriginal: 0, failed: 0 };
+  const links = md => (md.match(/\]\(<_assets - [^>\n]*>\)/g) || []).length;
+  for (const [id, entry] of Object.entries(manifest)) {
+    if (entry.deleted) continue;
+    const originalPath = path.join(ORIGINALS_DIR, id + '.json.gz');
+    if (!fs.existsSync(originalPath) || !ownsFile(id, entry)) { stats.noOriginal++; continue; }
+    let conv, messages, branches;
+    try {
+      conv = JSON.parse(zlib.gunzipSync(fs.readFileSync(originalPath)).toString());
+      if (!conv.conversation_id) conv.conversation_id = id;
+      messages = extractMessages(conv);
+      branches = extractBranches(conv);
+    } catch (e) {
+      stats.failed++;
+      console.log(`  ✗ Original data cannot be read, file left as it was: ${entry.folder}/${entry.filename}`);
+      continue;
+    }
+    const files = new Map([...messages, ...branches.flatMap(b => b.messages)].flatMap(m => m.files).map(f => [f.id, f]));
+    const names = uniqueNames([...files.values()]);
+    const filePath = path.join(folderPath(entry.folder), entry.filename);
+    const assetsFolder = '_assets - ' + entry.filename.replace(/\.md$/, '');
+    const saved = new Set([...files.keys()].filter(f => fs.existsSync(path.join(path.dirname(filePath), assetsFolder, names[f]))));
+    const before = fs.readFileSync(filePath, 'utf8');
+    const after = buildMarkdown(conv, messages, branches, assetsFolder, names, saved);
+    if (after === before) stats.same++;
+    else if (links(after) < links(before)) { stats.kept++; console.log(`  Kept as it was, the new text has fewer links: ${entry.folder}/${entry.filename}`); }
+    else { writeFile(filePath, after); stats.rewritten++; }
+  }
+  console.log(`Rebuilt from the original data: ${stats.rewritten} rewritten, ${stats.same} already the same, ${stats.kept} kept as they were, ${stats.noOriginal} without original data${stats.failed ? `, ${stats.failed} failed` : ''}`);
+  printVerification(manifest);
+  if (stats.kept + stats.failed > 0) process.exitCode = 1;
 }
 
 // --------------- Account-level data ---------------
@@ -921,4 +1049,4 @@ function run(job) {
   });
 }
 
-module.exports = { sync, saveOne, run, loadManifest, printVerification };
+module.exports = { sync, saveOne, rebuild, run, loadManifest, printVerification };
